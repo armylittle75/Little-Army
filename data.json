@@ -1,0 +1,213 @@
+{
+  "settings": {
+    "shopName": "Little Army",
+    "whatsapp": "923124488456",
+    "address": "Dak Khana Road, Mandi Bahauddin 50400, Pakistan",
+    "locationUrl": "https://share.google/TpCA3x2Mi9t0YDbNF",
+    "aboutText": "Little Army brings comfy, everyday kidswear and elegant ladies' fashion under one roof. We handpick every piece ourselves and ship it anywhere in Pakistan, with cash on delivery and easy WhatsApp ordering."
+  },
+  "sizes": [
+    "Newborn",
+    "0-3M",
+    "3-6M",
+    "6-12M",
+    "1-2Y",
+    "2-3Y",
+    "3-4Y",
+    "4-5Y",
+    "5-6Y",
+    "6-7Y",
+    "7-8Y",
+    "8-9Y",
+    "9-10Y",
+    "10-11Y",
+    "11-12Y",
+    "12-13Y",
+    "13-14Y",
+    "XS",
+    "S",
+    "M",
+    "L",
+    "XL",
+    "XXL",
+    "Free Size"
+  ],
+  "categories": [
+    {
+      "id": "kids",
+      "name": "Kids Wear"
+    },
+    {
+      "id": "ladies",
+      "name": "Ladies Wear"
+    },
+    {
+      "id": "toys",
+      "name": "Toys"
+    }
+  ],
+  "products": [
+    {
+      "id": "k1",
+      "category": "kids",
+      "name": "Boys Printed T-Shirt",
+      "price": 950,
+      "icon": "ic-tshirt",
+      "sizes": [
+        "Newborn",
+        "0-3M",
+        "3-6M",
+        "6-12M",
+        "1-2Y",
+        "2-3Y",
+        "3-4Y",
+        "4-5Y",
+        "5-6Y",
+        "6-7Y",
+        "7-8Y",
+        "8-9Y",
+        "9-10Y",
+        "10-11Y",
+        "11-12Y",
+        "12-13Y",
+        "13-14Y"
+      ]
+    },
+    {
+      "id": "k2",
+      "category": "kids",
+      "name": "Girls Party Frock",
+      "price": 2200,
+      "icon": "ic-dress",
+      "sizes": [
+        "XS",
+        "S",
+        "M",
+        "L"
+      ]
+    },
+    {
+      "id": "k3",
+      "category": "kids",
+      "name": "Kids Zipper Hoodie",
+      "price": 1750,
+      "icon": "ic-jacket",
+      "sizes": [
+        "Newborn",
+        "0-3M",
+        "3-6M",
+        "6-12M",
+        "1-2Y",
+        "2-3Y",
+        "3-4Y",
+        "4-5Y",
+        "5-6Y",
+        "6-7Y",
+        "7-8Y",
+        "8-9Y",
+        "9-10Y",
+        "10-11Y",
+        "11-12Y",
+        "12-13Y",
+        "13-14Y"
+      ]
+    },
+    {
+      "id": "k4",
+      "category": "kids",
+      "name": "Baby Romper (0-12m)",
+      "price": 850,
+      "icon": "ic-pajama",
+      "sizes": [
+        "Newborn",
+        "0-3M",
+        "3-6M",
+        "6-12M"
+      ]
+    },
+    {
+      "id": "l1",
+      "category": "ladies",
+      "name": "Lawn 3-Piece Suit",
+      "price": 3200,
+      "icon": "ic-robe",
+      "sizes": [
+        "S",
+        "M",
+        "L",
+        "XL"
+      ]
+    },
+    {
+      "id": "l2",
+      "category": "ladies",
+      "name": "Embroidered Kurti",
+      "price": 1800,
+      "icon": "ic-robe",
+      "sizes": [
+        "S",
+        "M",
+        "L",
+        "XL"
+      ]
+    },
+    {
+      "id": "l3",
+      "category": "ladies",
+      "name": "Classic Abaya",
+      "price": 3800,
+      "icon": "ic-robe",
+      "sizes": [
+        "S",
+        "M",
+        "L",
+        "XL"
+      ]
+    },
+    {
+      "id": "l4",
+      "category": "ladies",
+      "name": "Soft Pashmina Shawl",
+      "price": 1600,
+      "icon": "ic-scarf",
+      "sizes": [
+        "Free Size"
+      ],
+      "discount": 10
+    },
+    {
+      "id": "t1",
+      "category": "toys",
+      "name": "Soft Teddy Bear",
+      "price": 1200,
+      "icon": "ic-toy",
+      "sizes": []
+    },
+    {
+      "id": "t2",
+      "category": "toys",
+      "name": "Building Blocks Set",
+      "price": 1500,
+      "icon": "ic-toy",
+      "sizes": []
+    },
+    {
+      "id": "t3",
+      "category": "toys",
+      "name": "Remote Control Car",
+      "price": 2400,
+      "icon": "ic-toy",
+      "sizes": []
+    },
+    {
+      "id": "t4",
+      "category": "toys",
+      "name": "Kids Puzzle Game",
+      "price": 750,
+      "icon": "ic-toy",
+      "sizes": []
+    }
+  ],
+  "promoCodes": [],
+  "orders": {}
+}

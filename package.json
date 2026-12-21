@@ -1,0 +1,13 @@
+{
+  "name": "little-army",
+  "version": "2.0.0",
+  "description": "Little Army — shop, admin dashboard and backend, all in server.js",
+  "main": "server.js",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
