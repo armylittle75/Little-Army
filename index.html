@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Outfit Builder</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#e8eee9;--panel:#fff;--ink:#22303a;--line:#c3d0c8;--accent:#6b1f45;--on:#fff;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#172025;--panel:#222e34;--ink:#eef3ef;--line:#41525a;--accent:#e59ac0;--on:#1d1118;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 "Bricolage Grotesque",system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:24px 16px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}
+h1{grid-column:1/-1;margin:0;font-size:2.2rem}
+h2{font-size:1.1rem;margin:0 0 8px}
+.stage #photo{background:var(--panel);z-index:1}
+.stage #photo[hidden]{display:none}
+.stage{position:relative;aspect-ratio:2/3;background:var(--panel);border-radius:200px 200px 12px 12px;overflow:hidden}
+.stage img,.layer{position:absolute;inset:0;width:100%;height:100%}
+.stage img{object-fit:contain;transition:opacity .35s,transform .35s}
+.stage img.enter{opacity:0;transform:translateX(calc(var(--dir) * 24px))}
+.stage img.leave{opacity:0}
+section{margin-bottom:20px}
+.row{display:flex;align-items:center;gap:8px}
+.row p{flex:1;margin:0;text-align:center}
+button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer}
+button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.swatches{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.swatches button{width:64px;height:72px;padding:4px}
+.swatches img{width:100%;height:100%;object-fit:contain}
+button[aria-pressed="true"]{border:3px solid var(--accent)}
+dl{display:grid;grid-template-columns:1fr auto;gap:4px;border-top:2px solid var(--line);padding-top:12px}
+dd{margin:0;text-align:right}
+.total{font-size:1.5rem;font-weight:700}
+#reset{background:var(--accent);color:var(--on);border:0;width:100%}
+@media (max-width:600px){main{grid-template-columns:1fr}.stage{max-width:320px;width:100%;margin:auto}}
+@media (prefers-reduced-motion:reduce){.stage img{transition:none}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Build your outfit</h1>
+  <div class="stage">
+    <img id="model" alt="">
+    <div class="layer" id="bottomLayer"></div>
+    <div class="layer" id="topLayer"></div>
+    <img id="photo" alt="" hidden>
+  </div>
+  <div>
+    <div id="controls"></div>
+    <dl aria-live="polite">
+      <dt id="topName"></dt><dd id="topPrice"></dd>
+      <dt id="bottomName"></dt><dd id="bottomPrice"></dd>
+      <dt class="total">Total</dt><dd class="total" id="total"></dd>
+    </dl>
+    <button id="reset" type="button">Reset outfit</button>
+  </div>
+</main>
+<script>
+// All artwork shares one 400x600 canvas, so layers line up automatically.
+const svg = body => 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">' + body + '</svg>');
+const shape = (d, c) => svg('<path d="' + d + '" fill="' + c + '" stroke="#0003" stroke-width="3"/>');
+
+const TEE = 'M165 140Q200 165 235 140L300 170L280 232L250 218V330H150V218L120 232L100 170Z';
+const KURTA = 'M170 140Q200 165 230 140L270 158L305 300L272 310L250 225L275 420H125L150 225L128 310L95 300L130 158Z';
+const PANTS = 'M150 315H250L262 540H214L200 385L186 540H138Z';
+const SHORTS = 'M150 315H250L265 420H208L200 380L192 420H135Z';
+const SKIRT = 'M152 315H248L295 455Q200 480 105 455Z';
+
+// To use real photos, replace img with a transparent PNG path, e.g. 'images/top1.png'
+const CATALOG = {
+  top: [
+    { name: 'Maroon velvet kurta', price: 1500, img: shape(KURTA, '#6b1f45') },
+    { name: 'Mustard tee',  price: 950,  img: shape(TEE, '#e0a526') },
+    { name: 'Teal tee',     price: 1100, img: shape(TEE, '#17807e') }
+  ],
+  bottom: [
+    { name: 'Maroon velvet trousers', price: 1000, img: shape(PANTS, '#5a0f2b') },
+    { name: 'Khaki shorts',  price: 850,  img: shape(SHORTS, '#a99566') },
+    { name: 'Pink skirt',    price: 1200, img: shape(SKIRT, '#d9608c') }
+  ]
+};
+
+// Central state: the only place selections live
+const DEFAULTS = Object.freeze({ top: 0, bottom: 0 });
+let state = { ...DEFAULTS };
+
+function setState(changes, dir = 1) {
+  const previous = state;
+  state = { ...state, ...changes };
+  render(previous, dir);
+}
+
+const step = (type, dir) =>
+  setState({ [type]: (state[type] + dir + CATALOG[type].length) % CATALOG[type].length }, dir);
+
+const money = n => 'Rs. ' + n.toLocaleString('en-PK');
+const $ = id => document.getElementById(id);
+
+function swapImage(type, item, dir) {
+  const layer = $(type + 'Layer');
+  const img = new Image();
+  img.src = item.img;
+  img.alt = item.name;
+  img.className = 'enter';
+  img.style.setProperty('--dir', dir);
+  const old = [...layer.children];
+  layer.append(img);
+  img.decode().catch(() => {}).then(() => {
+    img.getBoundingClientRect(); // apply start position before transitioning
+    img.classList.remove('enter');
+    old.forEach(o => { o.classList.add('leave'); setTimeout(() => o.remove(), 350); });
+  });
+}
+
+// Real photo for a combination: photos/top1-bottom2.webp (or .jpg). Falls back to the drawing.
+let photoRequest = 0;
+function showPhoto() {
+  const request = ++photoRequest;
+  const base = 'photos/top' + (state.top + 1) + '-bottom' + (state.bottom + 1);
+  const photo = $('photo');
+  photo.hidden = true;
+  const tryLoad = ([ext, ...rest]) => {
+    if (!ext) return;
+    const probe = new Image();
+    probe.onload = () => {
+      if (request !== photoRequest) return;
+      photo.src = probe.src;
+      photo.alt = CATALOG.top[state.top].name + ' with ' + CATALOG.bottom[state.bottom].name;
+      photo.hidden = false;
+    };
+    probe.onerror = () => tryLoad(rest);
+    probe.src = base + '.' + ext;
+  };
+  tryLoad(['webp', 'jpg', 'jpeg', 'png']);
+}
+
+function render(previous, dir) {
+  showPhoto();
+  let total = 0;
+  for (const type in CATALOG) {
+    const item = CATALOG[type][state[type]];
+    total += item.price;
+    if (!previous || previous[type] !== state[type]) swapImage(type, item, dir);
+    $(type + 'Name').textContent = item.name;
+    $(type + 'Price').textContent = money(item.price);
+    document.querySelectorAll('[data-type="' + type + '"]').forEach((b, i) =>
+      b.setAttribute('aria-pressed', i === state[type]));
+  }
+  $('total').textContent = money(total);
+}
+
+function buildControls() {
+  for (const [type, items] of Object.entries(CATALOG)) {
+    const section = document.createElement('section');
+    const label = type === 'top' ? 'Tops' : 'Bottoms';
+    section.innerHTML = '<h2>' + label + '</h2><div class="row">' +
+      '<button type="button">Previous</button><p></p><button type="button">Next</button></div>' +
+      '<div class="swatches"></div>';
+    const [prev, next] = section.querySelectorAll('.row button');
+    prev.onclick = () => step(type, -1);
+    next.onclick = () => step(type, 1);
+    items.forEach((item, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.type = type;
+      b.title = item.name + ', ' + money(item.price);
+      const thumb = new Image();
+      thumb.src = item.img;
+      thumb.alt = item.name;
+      b.append(thumb);
+      b.onclick = () => setState({ [type]: i }, i > state[type] ? 1 : -1);
+      section.querySelector('.swatches').append(b);
+    });
+    $('controls').append(section);
+  }
+}
+
+$('model').src = svg('<g fill="#d7ad8d"><circle cx="200" cy="85" r="48"/><path d="M180 125h40v30l75 20 10 140h-22l-35-110v135l10 225h-40l-18-190-18 190h-40l10-225V205l-35 110H95l10-140 75-20Z"/></g>');
+$('reset').onclick = () => setState(DEFAULTS, -1);
+buildControls();
+render(null, 1);
+</script>
+</body>
+</html>

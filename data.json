@@ -197,7 +197,8 @@
       "name": "Remote Control Car",
       "price": 2400,
       "icon": "ic-toy",
-      "sizes": []
+      "sizes": [],
+      "image": "/images/t3-1798116628979.jpg"
     },
     {
       "id": "t4",
@@ -206,8 +207,96 @@
       "price": 750,
       "icon": "ic-toy",
       "sizes": []
+    },
+    {
+      "id": "k-maroon-suit",
+      "category": "kids",
+      "name": "Girls Maroon Velvet Suit",
+      "price": 2500,
+      "icon": "ic-dress",
+      "sizes": [
+        "6-12M",
+        "1-2Y",
+        "2-3Y",
+        "3-4Y",
+        "4-5Y"
+      ],
+      "image": "/images/maroon-velvet-suit.webp",
+      "view3d": "/suit-3d"
+    },
+    {
+      "id": "pmy1k1iel",
+      "name": "PENT",
+      "price": 1100,
+      "category": "kids",
+      "icon": "ic-trouser",
+      "sizes": [
+        "6-12M",
+        "1-2Y"
+      ],
+      "discount": 0,
+      "image": "/images/pmy1k1iel-1798116620547.jpg"
     }
   ],
   "promoCodes": [],
-  "orders": {}
+  "orders": {
+    "LA-70725": {
+      "id": "LA-70725",
+      "name": "Little Army",
+      "phone": "03485393402",
+      "city": "MANDI BHAWALDIN",
+      "address": "MBDIN",
+      "items": [
+        {
+          "id": "t2",
+          "name": "Building Blocks Set",
+          "size": "",
+          "qty": 1,
+          "price": 1500,
+          "originalPrice": 1500,
+          "discount": 0
+        },
+        {
+          "id": "t3",
+          "name": "Remote Control Car",
+          "size": "",
+          "qty": 1,
+          "price": 2400,
+          "originalPrice": 2400,
+          "discount": 0
+        }
+      ],
+      "subtotal": 3900,
+      "promoCode": "",
+      "promoDiscount": 0,
+      "total": 3900,
+      "itemSavings": 0,
+      "savings": 0,
+      "status": "Cancelled",
+      "history": [
+        {
+          "status": "Order placed",
+          "at": "2026-12-23T06:32:24.595Z"
+        },
+        {
+          "status": "Confirmed",
+          "at": "2026-12-23T06:33:11.654Z"
+        },
+        {
+          "status": "Packed",
+          "at": "2026-12-23T06:33:25.442Z"
+        },
+        {
+          "status": "Shipped",
+          "at": "2026-12-23T06:33:32.721Z"
+        },
+        {
+          "status": "Cancelled",
+          "at": "2026-12-23T07:39:54.181Z"
+        }
+      ],
+      "createdAt": "2026-12-23T06:32:24.595Z"
+    }
+  },
+  "suitAdded": true
 }

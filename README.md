@@ -26,3 +26,10 @@ npm start
 
 Deploy karne ke baad sabse pehle **Admin → Settings** mein ja kar apna
 asal WhatsApp number daal dein.
+
+## Backend-connected storefront features
+
+- Product search: `GET /api/search?q=...&limit=12`
+- Outfit finder recommendations: `POST /api/quiz/recommendations` with `{ "who": "kids|baby|ladies|toys", "vibe": "casual|party|winter|gift", "budget": 1500 }`
+- Three-item bundle pricing: `POST /api/bundle/quote` with `{ "productIds": ["id1", "id2", "id3"] }`. The server creates one-time, 24-hour deal tokens per product; checkout validates those tokens and calculates the saved order total server-side. The bundle discount is rejected if an admin-configured cost/margin floor prevents the full 10% offer.
+- Product prices and discounts continue to be calculated by the server; checkout does not trust browser-submitted prices.
