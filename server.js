@@ -60,16 +60,59 @@ const DEFAULT_DATA = {
   ],
   promoCodes: [],
   subscribers: [],
-  orders: {},
+  orders: {}, customers: [], carts: [], returns: [], auditLog: [], inventoryMovements: [], idempotency: [], analyticsEvents: [], visitorSessions: [], shippingZones: [], paymentMethods: [{ id:'cod', name:'Cash on Delivery', enabled:true, type:'cod' }],
 };
 
 function readData() {
-  try { return JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
+  try { return ensureCommerceData(JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); }
   catch (e) { writeData(DEFAULT_DATA); return JSON.parse(JSON.stringify(DEFAULT_DATA)); }
 }
 function writeData(data) {
-  fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+  const tmp = DB_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, DB_FILE);
 }
+function ensureCommerceData(data) {
+  for (const key of ['customers','carts','returns','auditLog','inventoryMovements','idempotency','analyticsEvents','visitorSessions','shippingZones','paymentMethods']) {
+    if (!Array.isArray(data[key])) data[key] = [];
+  }
+  if (!data.settings) data.settings = {};
+  if (!data.settings.shipping) data.settings.shipping = { defaultFee: 0, freeShippingMinimum: 0, zones: [] };
+  if (!data.settings.storePolicies) data.settings.storePolicies = { returnDays: 7, exchangeDays: 7, codEnabled: true };
+  if (!data.settings.paymentMethods) data.settings.paymentMethods = [{ id:'cod', name:'Cash on Delivery', enabled:true, type:'cod' }];
+  return data;
+}
+function audit(data, action, details, actor='admin') {
+  data.auditLog = Array.isArray(data.auditLog) ? data.auditLog : [];
+  data.auditLog.unshift({ id: require('crypto').randomBytes(8).toString('hex'), action, details: details || {}, actor, at: new Date().toISOString() });
+  data.auditLog = data.auditLog.slice(0, 1000);
+}
+function safeCustomerPhone(v) { return String(v || '').replace(/[^0-9+]/g, '').slice(0, 20); }
+function upsertCustomer(data, order) {
+  data.customers = Array.isArray(data.customers) ? data.customers : [];
+  const phone = safeCustomerPhone(order.phone);
+  let c = data.customers.find(x => safeCustomerPhone(x.phone) === phone);
+  if (!c) { c = { id:'cus_' + require('crypto').randomBytes(6).toString('hex'), name:String(order.name||'').slice(0,100), phone, email:String(order.email||'').slice(0,160), city:String(order.city||'').slice(0,80), address:String(order.address||'').slice(0,500), orderCount:0, totalSpent:0, createdAt:new Date().toISOString() }; data.customers.push(c); }
+  c.name = String(order.name || c.name).slice(0,100); c.city = String(order.city || c.city).slice(0,80);
+  c.address = String(order.address || c.address).slice(0,500); c.orderCount = (Number(c.orderCount)||0)+1;
+  c.totalSpent = (Number(c.totalSpent)||0)+Number(order.total||0); c.lastOrderAt = new Date().toISOString();
+  return c;
+}
+// Lightweight in-memory API throttling; production deployments should also use a reverse-proxy/WAF rate limiter.
+const apiHits = new Map();
+app.use((req,res,next) => {
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options','SAMEORIGIN');
+  if (req.path.startsWith('/api/')) {
+    const key = req.ip + ':' + req.path;
+    const now = Date.now(), row = apiHits.get(key) || { start:now, count:0 };
+    if (now-row.start > 60000) { row.start=now; row.count=0; }
+    row.count++; apiHits.set(key,row);
+    if (row.count > (req.path.includes('/admin') ? 120 : 180)) return res.status(429).json({error:'Too many requests. Thori dair baad dobara koshish karein.'});
+  }
+  next();
+});
 function slugify(name) {
   return name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || ('cat-' + Date.now());
 }
@@ -92,7 +135,7 @@ function enrichProduct(p, categories) {
   const discountSource = itemDiscount > 0 ? 'item' : (catDiscount > 0 ? 'category' : null);
   const finalPrice = effectiveDiscount > 0 ? Math.round(basePrice * (1 - effectiveDiscount / 100)) : basePrice;
   const { cost, margin, ...pub } = p;
-  return { ...pub, discount: itemDiscount, effectiveDiscount, discountSource, finalPrice };
+  return { ...pub, stock: pub.stock || undefined, trackInventory: pub.trackInventory === true, discount: itemDiscount, effectiveDiscount, discountSource, finalPrice };
 }
 
 function getMasterSizes(data) {
@@ -118,6 +161,10 @@ function evaluatePromo(rawCode, subtotal, promoCodes) {
   const promo = (promoCodes || []).find(p => normalizePromoCode(p.code) === code);
   if (!promo) return { ok: false, error: 'Invalid promo code.' };
   if (promo.active === false) return { ok: false, error: 'Yeh promo code abhi active nahi hai.' };
+  const now = Date.now();
+  if (promo.startsAt && now < new Date(promo.startsAt).getTime()) return { ok:false, error:'Yeh promo abhi start nahi hua.' };
+  if (promo.expiresAt && now > new Date(promo.expiresAt).getTime()) return { ok:false, error:'Yeh promo code expire ho gaya hai.' };
+  if (Number.isFinite(Number(promo.maxUses)) && Number(promo.maxUses) > 0 && Number(promo.usedCount||0) >= Number(promo.maxUses)) return { ok:false, error:'Is promo code ki usage limit poori ho gayi hai.' };
   const minOrder = Math.max(0, Number(promo.minOrder) || 0);
   if (subtotal < minOrder) {
     return { ok: false, error: `Yeh promo code kam az kam Rs. ${minOrder.toLocaleString()} ke order par apply hota hai.` };
@@ -218,8 +265,8 @@ app.get('/api/admin/subscribers', (req, res) => {
 
 app.post('/api/orders', (req, res) => {
   const { name, phone, city, address, items, promoCode } = req.body || {};
-  if (!name || !phone || !address || !Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({ error: 'Missing required order details.' });
+  if (!name || !phone || safeCustomerPhone(phone).replace(/\D/g,'').length < 8 || !address || String(address).length > 500 || !Array.isArray(items) || items.length === 0 || items.length > 60) {
+    return res.status(400).json({ error: 'Valid name, phone, address aur order items zaroori hain.' });
   }
   const data = readData();
   const used = new Set();
@@ -255,6 +302,14 @@ app.post('/api/orders', (req, res) => {
     const price = Math.max(0, Number(i.price) || 0);
     return { name: String(i.name || ''), size: i.size || '', qty, price, originalPrice: price, discount: 0 };
   });
+  // Enforce inventory only for products whose tracking has explicitly been enabled.
+  for (const line of safeItems) {
+    const product = data.products.find(p => p.id === line.id);
+    if (!product || product.trackInventory !== true) continue;
+    const stockKey = String(line.size || 'default');
+    const available = Number((product.stock || {})[stockKey] ?? (product.stock || {}).default ?? 0);
+    if (available < line.qty) return res.status(409).json({ error: `${product.name}: stock available nahi hai (${stockKey}).`, productId:product.id, size:stockKey, available });
+  }
   const subtotal = safeItems.reduce((s, i) => s + i.price * i.qty, 0);
   const originalTotal = safeItems.reduce((s, i) => s + i.originalPrice * i.qty, 0);
   const itemSavings = Math.max(0, originalTotal - subtotal);
@@ -269,18 +324,33 @@ app.post('/api/orders', (req, res) => {
       pr.promo.usedCount = (Number(pr.promo.usedCount) || 0) + 1;
     }
   }
-  const computedTotal = Math.max(0, subtotal - promoDiscount);
+  const shippingCfg = (data.settings || {}).shipping || {};
+  const cityKey = String(city || '').trim().toLowerCase();
+  const zone = (Array.isArray(shippingCfg.zones) ? shippingCfg.zones : []).find(z => (z.cities || []).some(c => String(c).toLowerCase() === cityKey));
+  const freeAt = Math.max(0, Number(zone?.freeShippingMinimum ?? shippingCfg.freeShippingMinimum) || 0);
+  const shippingFee = subtotal >= freeAt && freeAt > 0 ? 0 : Math.max(0, Number(zone?.fee ?? shippingCfg.defaultFee) || 0);
+  const computedTotal = Math.max(0, subtotal - promoDiscount) + shippingFee;
   const savings = itemSavings + promoDiscount;
 
+  const enabledPayments = ((data.settings || {}).paymentMethods || [{id:'cod',enabled:true}]).filter(m => m.enabled !== false);
+  const requestedPayment = String(req.body.paymentMethod || 'cod');
+  if (!enabledPayments.some(m => m.id === requestedPayment)) return res.status(400).json({ error:'Selected payment method available nahi hai.' });
+  // Idempotency prevents accidental duplicate orders on a repeated checkout submit.
+  const idem = String(req.get('Idempotency-Key') || req.body.idempotencyKey || '').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,100);
+  if (idem) {
+    const prior = (data.idempotency || []).find(x => x.key === idem);
+    if (prior && data.orders[prior.orderId]) return res.json(data.orders[prior.orderId]);
+  }
   let id;
   do { id = genOrderId(); } while (data.orders[id]);
   const order = {
-    id, name, phone, city: city || '', address, offersOk: req.body.offersOk === true,
+    id, name:String(name).slice(0,100), phone:safeCustomerPhone(phone), email:String(req.body.email||'').slice(0,160), city:String(city||'').slice(0,80), address:String(address).slice(0,500), sessionId:String(req.body.sessionId||'').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,80), paymentMethod:String(req.body.paymentMethod||'cod').slice(0,40), paymentStatus:'Pending', shippingFee, offersOk: req.body.offersOk === true,
     items: safeItems,
     subtotal,
     promoCode: appliedPromo,
     promoDiscount,
     total: computedTotal,
+    shippingFee,
     itemSavings,
     savings,
     status: STATUSES[0],
@@ -288,6 +358,18 @@ app.post('/api/orders', (req, res) => {
     createdAt: new Date().toISOString(),
   };
   data.orders[id] = order;
+  for (const line of safeItems) {
+    const product = data.products.find(p => p.id === line.id);
+    if (!product || product.trackInventory !== true) continue;
+    const key = String(line.size || 'default'); product.stock = product.stock || {};
+    const before = Number(product.stock[key] ?? product.stock.default ?? 0); product.stock[key] = Math.max(0, before-line.qty);
+    data.inventoryMovements = Array.isArray(data.inventoryMovements) ? data.inventoryMovements : [];
+    data.inventoryMovements.push({id:require('crypto').randomBytes(6).toString('hex'),productId:product.id,size:key,before,after:product.stock[key],delta:-line.qty,reason:'Order '+id,at:new Date().toISOString()});
+  }
+  if (idem) { data.idempotency = Array.isArray(data.idempotency) ? data.idempotency : []; data.idempotency.push({key:idem,orderId:id,at:new Date().toISOString()}); data.idempotency=data.idempotency.slice(-2000); }
+  const customer = upsertCustomer(data, order);
+  if (order.sessionId) { customer.lastSessionId = order.sessionId; const vs = (data.visitorSessions||[]).find(x => x.sessionId === order.sessionId); if (vs) { vs.customerId = customer.id; vs.customerName = customer.name; vs.orderId = id; } }
+  audit(data,'order.created',{orderId:id,total:order.total},'customer');
   writeData(data);
   used.forEach(t => DEALS.delete(t));
   res.json(order);
@@ -1150,6 +1232,25 @@ app.post('/api/admin/image/:id', express.raw({ type: 'image/jpeg', limit: '3mb' 
   writeData(data);
 })();
 
+app.get('/visitor-tracking.js',(req,res)=>res.type('js').send(`(function(){
+ try {
+  var choice=localStorage.getItem('la_analytics_choice');
+  function start(){
+   var sid=localStorage.getItem('la_visitor_session');
+   if(!sid){sid='la_'+Math.random().toString(36).slice(2)+Date.now().toString(36);localStorage.setItem('la_visitor_session',sid);}
+   var started=Date.now(),path=location.pathname,product=(path.match(/^\\/product\\/([^/]+)/)||[])[1]||'';
+   function send(type,extra){var data=Object.assign({sessionId:sid,type:type,page:location.pathname,productId:product,device:/Mobi|Android/i.test(navigator.userAgent)?'mobile':'desktop',referrer:document.referrer?new URL(document.referrer).origin:'',consent:true},extra||{});try{if(navigator.sendBeacon){navigator.sendBeacon('/api/track',new Blob([JSON.stringify(data)],{type:'application/json'}));}else{fetch('/api/track',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data),keepalive:true});}}catch(e){}}
+   window.LAtrack=send;send('page_view');if(product)send('product_view');
+   document.addEventListener('click',function(e){var el=e.target.closest('a,button');if(!el)return;var label=(el.innerText||el.getAttribute('aria-label')||el.title||'').trim().replace(/\s+/g,' ').slice(0,90);var txt=label.toLowerCase();var type=/add to (bag|cart)|add to basket/.test(txt)?'add_to_cart':(/checkout|place order|buy now/.test(txt)?'checkout_start':'click');send(type,{label:label});});
+   document.addEventListener('submit',function(e){var f=e.target;if(f&&(/checkout|order/i.test((f.id||'')+' '+(f.action||''))))send('checkout_start');});
+   function exit(){send('page_exit',{durationSeconds:Math.round((Date.now()-started)/1000)});}window.addEventListener('pagehide',exit);document.addEventListener('visibilitychange',function(){if(document.visibilityState==='hidden')exit();});
+  }
+  if(choice==='yes'){start();return;}if(choice==='no')return;
+  var box=document.createElement('div');box.style.cssText='position:fixed;z-index:99999;left:12px;right:12px;bottom:12px;max-width:720px;margin:auto;background:#fff8f1;color:#2a2420;border:1px solid #e5ded3;border-radius:14px;padding:14px 16px;box-shadow:0 8px 28px rgba(0,0,0,.18);font:14px/1.45 Arial,sans-serif';
+  box.innerHTML='<b>Website analytics</b><div style="margin:5px 0 10px">We can collect pages and products viewed, clicks and cart activity to improve this store. We do not collect passwords or payment card details.</div><button data-choice="yes" style="background:#1f8a9e;color:white;border:0;border-radius:20px;padding:8px 16px;margin-right:8px;cursor:pointer">Allow analytics</button><button data-choice="no" style="background:#eee;color:#222;border:0;border-radius:20px;padding:8px 16px;cursor:pointer">Reject</button>';
+  document.body.appendChild(box);box.addEventListener('click',function(e){var v=e.target&&e.target.getAttribute('data-choice');if(!v)return;localStorage.setItem('la_analytics_choice',v);box.remove();if(v==='yes')start();});
+ }catch(e){}
+})();`));
 app.get('/bot.js', (req, res) => res.type('js').send('(' + botClient.toString() + ')();'));
 app.get('/admin-bot.js', (req, res) => res.type('js').send('(' + adminClient.toString() + ')();'));
 
@@ -1163,12 +1264,16 @@ app.get('/api/admin/orders', (req, res) => {
 app.patch('/api/admin/orders/:id', (req, res) => {
   if (!checkPassword(req)) return res.status(401).json({ error: 'Wrong password.' });
   const status = req.body.status;
-  if (!STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status.' });
+  if (status !== undefined && !STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status.' });
   const data = readData();
   const order = data.orders[req.params.id.toUpperCase()];
   if (!order) return res.status(404).json({ error: 'Order not found.' });
-  order.status = status;
-  order.history.push({ status, at: new Date().toISOString() });
+  if (status) { order.status = status; order.history.push({ status, at: new Date().toISOString() }); }
+  if (req.body.paymentStatus !== undefined) { if (!['Pending','Paid','Failed','Refunded'].includes(req.body.paymentStatus)) return res.status(400).json({error:'Invalid payment status.'}); order.paymentStatus=req.body.paymentStatus; }
+  if (req.body.trackingCode !== undefined) order.trackingCode=String(req.body.trackingCode).slice(0,100);
+  if (req.body.courier !== undefined) order.courier=String(req.body.courier).slice(0,80);
+  if (req.body.adminNote !== undefined) order.adminNote=String(req.body.adminNote).slice(0,1000);
+  audit(data,'order.updated',{orderId:order.id,status:order.status,paymentStatus:order.paymentStatus});
   writeData(data);
   res.json(order);
 });
@@ -1300,12 +1405,15 @@ app.patch('/api/admin/products/:id', (req, res) => {
   const product = data.products.find(p => p.id === req.params.id);
   if (!product) return res.status(404).json({ error: 'Product not found.' });
   const { sizes, discount } = req.body || {};
-  if (sizes !== undefined) {
-    product.sizes = Array.isArray(sizes) ? sizes.map(s => String(s).trim()).filter(Boolean) : [];
-  }
-  if (discount !== undefined) {
-    product.discount = normalizeDiscount(discount);
-  }
+  if (sizes !== undefined) product.sizes = Array.isArray(sizes) ? sizes.map(s => String(s).trim()).filter(Boolean) : [];
+  if (discount !== undefined) product.discount = normalizeDiscount(discount);
+  if (req.body.name !== undefined) product.name = String(req.body.name).trim().slice(0,160);
+  if (req.body.description !== undefined) product.description = String(req.body.description).slice(0,3000);
+  if (req.body.price !== undefined) { const price=Number(req.body.price); if(!Number.isFinite(price)||price<0||price>10000000)return res.status(400).json({error:'Invalid product price.'}); product.price=Math.round(price); }
+  if (req.body.sku !== undefined) product.sku = String(req.body.sku).slice(0,80);
+  if (req.body.trackInventory !== undefined) product.trackInventory = Boolean(req.body.trackInventory);
+  if (req.body.stock !== undefined && req.body.stock && typeof req.body.stock === 'object' && !Array.isArray(req.body.stock)) { product.stock={}; for(const [k,v] of Object.entries(req.body.stock).slice(0,50)){const n=Number(v);if(!Number.isInteger(n)||n<0||n>100000)return res.status(400).json({error:'Invalid stock quantity.'});product.stock[String(k).slice(0,40)]=n;} }
+  if (req.body.lowStockThreshold !== undefined) product.lowStockThreshold = Math.max(0,Math.min(10000,Math.round(Number(req.body.lowStockThreshold)||0)));
   writeData(data);
   res.json(enrichProduct(product, data.categories));
 });
@@ -1382,6 +1490,93 @@ app.delete('/api/admin/promos/:code', (req, res) => {
   writeData(data);
   res.json({ ok: true });
 });
+
+// ---------------- FULL COMMERCE BACKEND ----------------
+// Public checkout helpers
+app.get('/api/payment-methods', (req,res) => {
+  const d=ensureCommerceData(readData());
+  res.json((d.settings.paymentMethods || d.paymentMethods).filter(x=>x.enabled!==false).map(({id,name,type,instructions})=>({id,name,type,instructions:type==='cod'?'Payment cash mein parcel receive karte waqt.':(instructions||'')})));
+});
+app.post('/api/shipping/quote', (req,res) => {
+  const d=ensureCommerceData(readData()), subtotal=Math.max(0,Number(req.body.subtotal)||0), city=String(req.body.city||'').trim().toLowerCase();
+  const cfg=d.settings.shipping||{}; const zones=Array.isArray(cfg.zones)?cfg.zones:[];
+  const zone=zones.find(z=>(z.cities||[]).some(c=>String(c).toLowerCase()===city));
+  const freeAt=Math.max(0,Number(zone?.freeShippingMinimum ?? cfg.freeShippingMinimum)||0);
+  const fee=subtotal>=freeAt && freeAt>0 ? 0 : Math.max(0,Number(zone?.fee ?? cfg.defaultFee)||0);
+  res.json({city,shippingFee:fee,freeShippingMinimum:freeAt,freeShipping:fee===0,zone:zone?.name||'Standard delivery'});
+});
+app.post('/api/carts/sync', (req,res) => {
+  const b=req.body||{}, token=String(b.cartId||'').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,80);
+  if(!token) return res.status(400).json({error:'Cart ID required.'});
+  const d=ensureCommerceData(readData()), items=Array.isArray(b.items)?b.items.slice(0,60).map(i=>({id:String(i.id||'').slice(0,80),qty:Math.min(99,Math.max(1,Math.round(Number(i.qty)||1))),size:String(i.size||'').slice(0,30)})):[];
+  let cart=d.carts.find(x=>x.id===token); if(!cart){cart={id:token,createdAt:new Date().toISOString()};d.carts.push(cart);}
+  cart.items=items;cart.updatedAt=new Date().toISOString();cart.email=String(b.email||'').slice(0,160);cart.phone=safeCustomerPhone(b.phone);cart.status='active';
+  writeData(d);res.json({ok:true,cartId:token,itemCount:items.reduce((n,x)=>n+x.qty,0)});
+});
+app.post('/api/returns', (req,res) => {
+  const b=req.body||{}, orderId=String(b.orderId||'').toUpperCase(), d=ensureCommerceData(readData()), order=d.orders[orderId];
+  if(!order) return res.status(404).json({error:'Order not found.'});
+  if(safeCustomerPhone(b.phone)!==safeCustomerPhone(order.phone)) return res.status(403).json({error:'Order phone number match nahi karta.'});
+  const policy=d.settings.storePolicies||{}, days=Math.max(0,Number(policy.returnDays)||7);
+  if(Date.now()-new Date(order.createdAt).getTime()>days*86400000) return res.status(400).json({error:`Return window ${days} din ki hai aur expire ho chuki hai.`});
+  const itemIds=Array.isArray(b.items)?b.items.map(String):[];
+  const ret={id:'RET-'+require('crypto').randomBytes(4).toString('hex').toUpperCase(),orderId,items:itemIds,reason:String(b.reason||'').slice(0,500),phone:safeCustomerPhone(b.phone),status:'Requested',createdAt:new Date().toISOString()};
+  d.returns.push(ret);audit(d,'return.requested',{returnId:ret.id,orderId},'customer');writeData(d);res.status(201).json(ret);
+});
+
+// Privacy-conscious first-party visitor analytics. No passwords, card data, form contents or raw IPs are collected.
+app.post('/api/track', (req,res)=>{
+  const b=req.body||{}, sid=String(b.sessionId||'').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,80);
+  const allowed=new Set(['page_view','page_exit','product_view','click','add_to_cart','remove_from_cart','checkout_start','search','newsletter_signup']);
+  const type=String(b.type||'');
+  if(!sid || !allowed.has(type)) return res.status(400).json({error:'Invalid tracking event.'});
+  const d=ensureCommerceData(readData()), now=new Date().toISOString();
+  const page=('/'+String(b.page||'/').split('?')[0].replace(/^\/+/, '')).slice(0,240);
+  let session=d.visitorSessions.find(x=>x.sessionId===sid);
+  if(!session){session={sessionId:sid,startedAt:now,lastSeenAt:now,pageViews:0,eventCount:0,pages:[],device:String(b.device||'').slice(0,80),referrer:String(b.referrer||'').slice(0,240),consent:b.consent===true};d.visitorSessions.unshift(session);}
+  session.lastSeenAt=now; session.eventCount=(session.eventCount||0)+1;
+  if(type==='page_view'){session.pageViews=(session.pageViews||0)+1;session.currentPage=page;session.pages=Array.isArray(session.pages)?session.pages:[];session.pages.unshift({page,at:now});session.pages=session.pages.slice(0,100);}
+  if(type==='page_exit') session.lastDurationSeconds=Math.min(3600,Math.max(0,Number(b.durationSeconds)||0));
+  const event={id:require('crypto').randomBytes(7).toString('hex'),sessionId:sid,type,page,at:now};
+  if(b.productId) event.productId=String(b.productId).slice(0,80);
+  if(b.label) event.label=String(b.label).replace(/\s+/g,' ').slice(0,100);
+  if(type==='search' && b.term) event.term=String(b.term).slice(0,80);
+  d.analyticsEvents.unshift(event); d.analyticsEvents=d.analyticsEvents.slice(0,12000); d.visitorSessions=d.visitorSessions.slice(0,5000);
+  writeData(d);res.json({ok:true});
+});
+app.get('/api/admin/analytics', (req,res)=>{
+  if(!checkPassword(req)) return res.status(401).json({error:'Wrong password.'});
+  const d=ensureCommerceData(readData()), events=d.analyticsEvents||[], sessions=d.visitorSessions||[], since=Date.now()-30*86400000;
+  const recent=sessions.filter(x=>new Date(x.lastSeenAt||x.startedAt).getTime()>=since);
+  const pages={}, products={}; events.filter(e=>new Date(e.at).getTime()>=since).forEach(e=>{if(e.type==='page_view')pages[e.page]=(pages[e.page]||0)+1;if(e.type==='product_view')products[e.productId||e.page]=(products[e.productId||e.page]||0)+1;});
+  res.json({summary:{visitors:recent.length,pageViews:events.filter(e=>e.type==='page_view'&&new Date(e.at).getTime()>=since).length,productViews:events.filter(e=>e.type==='product_view'&&new Date(e.at).getTime()>=since).length,addToCart:events.filter(e=>e.type==='add_to_cart'&&new Date(e.at).getTime()>=since).length,checkoutStarts:events.filter(e=>e.type==='checkout_start'&&new Date(e.at).getTime()>=since).length},popularPages:Object.entries(pages).sort((a,b)=>b[1]-a[1]).slice(0,15).map(([page,views])=>({page,views})),popularProducts:Object.entries(products).sort((a,b)=>b[1]-a[1]).slice(0,15).map(([productId,views])=>({productId,views,productName:(d.products.find(p=>p.id===productId)||{}).name||productId})),sessions:recent.slice(0,250),events:events.slice(0,500)});
+});
+
+// Admin overview, analytics and operational reports
+app.get('/api/admin/dashboard', (req,res)=>{
+  if(!checkPassword(req)) return res.status(401).json({error:'Wrong password.'});
+  const d=ensureCommerceData(readData()), orders=Object.values(d.orders||{}), now=new Date(), today=now.toISOString().slice(0,10), month=now.toISOString().slice(0,7);
+  const sum=a=>a.reduce((n,o)=>n+Number(o.total||0),0), todayOrders=orders.filter(o=>String(o.createdAt||'').startsWith(today)), monthOrders=orders.filter(o=>String(o.createdAt||'').startsWith(month));
+  const counts={}; orders.forEach(o=>counts[o.status]=(counts[o.status]||0)+1);
+  const lowStock=d.products.filter(p=>p.stock && Object.values(p.stock).some(n=>Number(n)<=5)).map(p=>({id:p.id,name:p.name,stock:p.stock}));
+  res.json({currency:'PKR',totals:{orders:orders.length,revenue:sum(orders.filter(o=>!['Cancelled'].includes(o.status))),todayOrders:todayOrders.length,todayRevenue:sum(todayOrders),monthOrders:monthOrders.length,monthRevenue:sum(monthOrders),products:d.products.length,customers:d.customers.length,pendingOrders:orders.filter(o=>['Order placed','Confirmed'].includes(o.status)).length,returns:d.returns.filter(r=>r.status==='Requested').length,activeCarts:d.carts.filter(c=>c.status==='active').length},orderStatuses:counts,lowStock});
+});
+app.get('/api/admin/customers', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const d=ensureCommerceData(readData());res.json(d.customers.slice().sort((a,b)=>String(b.lastOrderAt||'').localeCompare(String(a.lastOrderAt||''))));});
+app.get('/api/admin/carts', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});res.json(ensureCommerceData(readData()).carts.slice().sort((a,b)=>String(b.updatedAt||'').localeCompare(String(a.updatedAt||''))));});
+app.get('/api/admin/returns', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});res.json(ensureCommerceData(readData()).returns.slice().reverse());});
+app.patch('/api/admin/returns/:id', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const d=ensureCommerceData(readData()),r=d.returns.find(x=>x.id===req.params.id);if(!r)return res.status(404).json({error:'Return not found.'});const allowed=['Requested','Approved','Rejected','Received','Refunded','Exchanged'];if(!allowed.includes(req.body.status))return res.status(400).json({error:'Invalid return status.'});r.status=req.body.status;r.updatedAt=new Date().toISOString();r.adminNote=String(req.body.note||'').slice(0,500);audit(d,'return.updated',{returnId:r.id,status:r.status});writeData(d);res.json(r);});
+app.get('/api/admin/inventory', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const d=readData();res.json(d.products.map(p=>({id:p.id,name:p.name,sku:p.sku||p.id,stock:p.stock||{},trackInventory:p.trackInventory===true,lowStockThreshold:Number(p.lowStockThreshold)||5,price:p.price})));});
+app.patch('/api/admin/inventory/:id', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const d=ensureCommerceData(readData()),p=d.products.find(x=>x.id===req.params.id);if(!p)return res.status(404).json({error:'Product not found.'});const size=String(req.body.size||'default').slice(0,40),qty=Number(req.body.quantity);if(!Number.isInteger(qty)||qty<0||qty>100000)return res.status(400).json({error:'Stock quantity invalid.'});p.stock=p.stock||{};const before=Number(p.stock[size])||0;p.stock[size]=qty;p.trackInventory=true;p.sku=String(req.body.sku||p.sku||p.id).slice(0,80);d.inventoryMovements.push({id:require('crypto').randomBytes(6).toString('hex'),productId:p.id,size,before,after:qty,delta:qty-before,reason:String(req.body.reason||'Manual adjustment').slice(0,120),at:new Date().toISOString()});audit(d,'inventory.adjusted',{productId:p.id,size,before,after:qty});writeData(d);res.json({id:p.id,size,quantity:qty});});
+app.get('/api/admin/inventory/movements', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});res.json(ensureCommerceData(readData()).inventoryMovements.slice(-500).reverse());});
+app.get('/api/admin/shipping', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});res.json(ensureCommerceData(readData()).settings.shipping);});
+app.post('/api/admin/shipping', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const d=ensureCommerceData(readData()),b=req.body||{};const fee=Math.max(0,Math.round(Number(b.defaultFee)||0)),free=Math.max(0,Math.round(Number(b.freeShippingMinimum)||0));const zones=Array.isArray(b.zones)?b.zones.slice(0,100).map(z=>({name:String(z.name||'').slice(0,80),cities:Array.isArray(z.cities)?z.cities.map(c=>String(c).trim().slice(0,80)).filter(Boolean).slice(0,100):[],fee:Math.max(0,Math.round(Number(z.fee)||0)),freeShippingMinimum:Math.max(0,Math.round(Number(z.freeShippingMinimum)||0))})):[];d.settings.shipping={defaultFee:fee,freeShippingMinimum:free,zones};audit(d,'shipping.settings.updated',d.settings.shipping);writeData(d);res.json(d.settings.shipping);});
+app.get('/api/admin/payment-methods', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});res.json(ensureCommerceData(readData()).settings.paymentMethods);});
+app.post('/api/admin/payment-methods', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const d=ensureCommerceData(readData()),list=Array.isArray(req.body.methods)?req.body.methods:[];if(!list.length||list.length>10)return res.status(400).json({error:'1 se 10 payment methods dein.'});d.settings.paymentMethods=list.map((m,i)=>({id:String(m.id||('pay'+i)).replace(/[^a-z0-9_-]/gi,'').slice(0,40),name:String(m.name||'').slice(0,80),type:['cod','bank','wallet','manual'].includes(m.type)?m.type:'manual',enabled:m.enabled!==false,instructions:String(m.instructions||'').slice(0,500)})).filter(m=>m.name);if(!d.settings.paymentMethods.some(m=>m.enabled))return res.status(400).json({error:'Kam az kam aik payment method active rakhein.'});audit(d,'payment.methods.updated',{count:d.settings.paymentMethods.length});writeData(d);res.json(d.settings.paymentMethods);});
+app.get('/api/admin/reports/sales', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const d=readData(),from=String(req.query.from||'').slice(0,10),to=String(req.query.to||'9999-12-31').slice(0,10),orders=Object.values(d.orders).filter(o=>String(o.createdAt||'').slice(0,10)>=from&&String(o.createdAt||'').slice(0,10)<=to);const byDay={};orders.forEach(o=>{const day=String(o.createdAt||'').slice(0,10);byDay[day]=byDay[day]||{orders:0,revenue:0};byDay[day].orders++;if(o.status!=='Cancelled')byDay[day].revenue+=Number(o.total)||0;});res.json({from,to,orders:orders.length,revenue:orders.reduce((n,o)=>n+(o.status==='Cancelled'?0:Number(o.total)||0),0),daily:Object.entries(byDay).sort((a,b)=>a[0].localeCompare(b[0])).map(([date,v])=>({date,...v}))});});
+app.get('/api/admin/export/orders.csv', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const rows=Object.values(readData().orders);const q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';const csv=['Order ID,Date,Customer,Phone,City,Status,Items,Subtotal,Shipping,Discount,Total',...rows.map(o=>[o.id,o.createdAt,o.name,o.phone,o.city,o.status,(o.items||[]).map(i=>i.name+' x'+i.qty).join('; '),o.subtotal,o.shippingFee||0,o.promoDiscount||0,o.total].map(q).join(','))].join('\r\n');res.setHeader('Content-Type','text/csv; charset=utf-8');res.setHeader('Content-Disposition','attachment; filename="little-army-orders.csv"');res.send('\uFEFF'+csv);});
+app.get('/api/admin/audit-log', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});res.json(ensureCommerceData(readData()).auditLog.slice(0,300));});
+app.get('/api/admin/backup', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const d=readData();audit(d,'backup.exported',{});writeData(d);res.setHeader('Content-Type','application/json');res.setHeader('Content-Disposition','attachment; filename="little-army-backup.json"');res.send(JSON.stringify(d,null,2));});
+app.post('/api/admin/restore', (req,res)=>{if(!checkPassword(req))return res.status(401).json({error:'Wrong password.'});const b=req.body&&req.body.backup;if(!b||!Array.isArray(b.products)||!b.orders||typeof b.orders!=='object')return res.status(400).json({error:'Invalid backup file.'});const d=ensureCommerceData(b);writeData(d);res.json({ok:true,products:d.products.length,orders:Object.keys(d.orders).length});});
 
 // ---------------- FRONTEND (embedded) ----------------
 const STORE_HTML = `<!DOCTYPE html>
@@ -2019,23 +2214,7 @@ const STORE_HTML = `<!DOCTYPE html>
   </div>
 </section>
 
-<section class="reviews-section">
-  <div class="reviews-head">
-    <span class="eyebrow-pill" style="background:#fff;color:var(--gold-ink);">Happy Parents</span>
-    <h2>Loved across <em>Pakistan.</em></h2>
-    <p>Real feedback from moms and families who shop Little Army.</p>
-  </div>
-  <div class="rev-marquee">
-    <div class="rev-card"><div class="rev-stars">&#9733;&#9733;&#9733;&#9733;&#9733;</div><p class="rev-quote">"Kapra bohot soft hai aur sizing bilkul exact aayi mere 5 saal ke bete ke liye. Highly recommended!"</p><div class="rev-meta"><div class="rev-avatar">AK</div><div><strong>Ayesha Khan</strong><span>Lahore · Kids Wear</span></div></div></div>
-    <div class="rev-card"><div class="rev-stars">&#9733;&#9733;&#9733;&#9733;&#9733;</div><p class="rev-quote">"Frock aur teddy bear dono gift box ke liye mangwaye, quality dekh kar dil khush ho gaya."</p><div class="rev-meta"><div class="rev-avatar">SR</div><div><strong>Sana Raza</strong><span>Mandi Bahauddin · Kids &amp; Toys</span></div></div></div>
-    <div class="rev-card"><div class="rev-stars">&#9733;&#9733;&#9733;&#9733;&#9733;</div><p class="rev-quote">"WhatsApp ordering itni easy thi, 3 din mein parcel COD par mil gaya. Stitching bohat saaf hai."</p><div class="rev-meta"><div class="rev-avatar">HF</div><div><strong>Hina Fatima</strong><span>Islamabad · Ladies Wear</span></div></div></div>
-    <div class="rev-card"><div class="rev-stars">&#9733;&#9733;&#9733;&#9733;&#9733;</div><p class="rev-quote">"Baby romper ka stuff newborn skin ke liye super comfy hai. Dobara zaroor order karungi."</p><div class="rev-meta"><div class="rev-avatar">MA</div><div><strong>Maryam Ali</strong><span>Gujrat · Baby Wear</span></div></div></div>
-    <div class="rev-card"><div class="rev-stars">&#9733;&#9733;&#9733;&#9733;&#9733;</div><p class="rev-quote">"Kapra bohot soft hai aur sizing bilkul exact aayi mere 5 saal ke bete ke liye. Highly recommended!"</p><div class="rev-meta"><div class="rev-avatar">AK</div><div><strong>Ayesha Khan</strong><span>Lahore · Kids Wear</span></div></div></div>
-    <div class="rev-card"><div class="rev-stars">&#9733;&#9733;&#9733;&#9733;&#9733;</div><p class="rev-quote">"Frock aur teddy bear dono gift box ke liye mangwaye, quality dekh kar dil khush ho gaya."</p><div class="rev-meta"><div class="rev-avatar">SR</div><div><strong>Sana Raza</strong><span>Mandi Bahauddin · Kids &amp; Toys</span></div></div></div>
-    <div class="rev-card"><div class="rev-stars">&#9733;&#9733;&#9733;&#9733;&#9733;</div><p class="rev-quote">"WhatsApp ordering itni easy thi, 3 din mein parcel COD par mil gaya. Stitching bohat saaf hai."</p><div class="rev-meta"><div class="rev-avatar">HF</div><div><strong>Hina Fatima</strong><span>Islamabad · Ladies Wear</span></div></div></div>
-    <div class="rev-card"><div class="rev-stars">&#9733;&#9733;&#9733;&#9733;&#9733;</div><p class="rev-quote">"Baby romper ka stuff newborn skin ke liye super comfy hai. Dobara zaroor order karungi."</p><div class="rev-meta"><div class="rev-avatar">MA</div><div><strong>Maryam Ali</strong><span>Gujrat · Baby Wear</span></div></div></div>
-  </div>
-</section>
+
 
 <section class="about-section" id="about">
   <div class="about-card">
@@ -2420,6 +2599,7 @@ function pickSize(btn){
 
 function addToCart(id){
   const p = PRODUCTS.find(x=>x.id===id);
+  if(p && window.LAtrack) window.LAtrack('add_to_cart',{label:p.name,productId:id});
   if(!p) return;
   const size = selectedSize[id];
   const basePrice = Number(p.price) || 0;
@@ -2564,7 +2744,7 @@ async function submitCheckout(){
   if(!name || !phone || !address){ showToast('Please fill in name, phone and address'); return; }
 
   const payload = {
-    name, phone, city, address, offersOk: document.getElementById('offersOk').checked,
+    name, phone, city, address, sessionId: (function(){try{return localStorage.getItem('la_visitor_session')||'';}catch(e){return '';}})(), offersOk: document.getElementById('offersOk').checked,
     items: cart.map(c=>({id:c.id, name:c.name, size:c.size, qty:c.qty, price:c.price, deal:c.deal})),
     promoCode: appliedPromo ? appliedPromo.code : '',
     total: cartSubtotal(),
@@ -3028,7 +3208,7 @@ renderQuiz();
 initBot();
 loadData();
 </script>
-<p style="text-align:center;margin:28px 0"><a href="/products" style="display:inline-block;background:#6b1f45;color:#fff;padding:12px 26px;border-radius:999px;text-decoration:none;font-weight:700">Tamam products aur reviews</a></p>
+
 <script src="/bot.js"></script>
 </body>
 </html>
@@ -3129,11 +3309,22 @@ const ADMIN_HTML = `<!DOCTYPE html>
 
   <div class="tabs">
     <button class="tab-btn active" data-tab="orders" onclick="showTab('orders')">Orders</button>
+    <button class="tab-btn" data-tab="tracking" onclick="showTab('tracking');loadTracking()">Customer Tracking</button>
     <button class="tab-btn" data-tab="products" onclick="showTab('products')">Products</button>
     <button class="tab-btn" data-tab="sizes" onclick="showTab('sizes')">Sizes</button>
     <button class="tab-btn" data-tab="categories" onclick="showTab('categories')">Categories</button>
     <button class="tab-btn" data-tab="promos" onclick="showTab('promos')">Promo Codes</button>
     <button class="tab-btn" data-tab="settings" onclick="showTab('settings')">Settings</button>
+  </div>
+
+  <!-- CUSTOMER TRACKING -->
+  <div class="tab-panel" id="tab-tracking">
+    <div class="panel-card"><div class="refresh-row"><div><h2>Customer activity — last 30 days</h2><p class="sub">Visitors, viewed pages/products, cart and checkout activity. Visitor IDs are anonymous until an order is placed.</p></div><button onclick="loadTracking()">Refresh</button></div><div id="trackingSummary"></div></div>
+    <div class="panel-card"><h2>Popular pages</h2><div id="trackingPages"></div></div>
+    <div class="panel-card"><h2>Popular products</h2><div id="trackingProducts"></div></div>
+    <div class="panel-card"><h2>Customer profiles &amp; purchase history</h2><div id="trackingCustomers"></div></div>
+    <div class="panel-card"><h2>Recent visitor sessions</h2><div id="trackingSessions"></div></div>
+    <div class="panel-card"><h2>Recent activity</h2><div id="trackingEvents"></div></div>
   </div>
 
   <!-- ORDERS -->
@@ -3374,6 +3565,20 @@ async function init(isLogin){
 function showTab(tab){
   document.querySelectorAll('.tab-btn').forEach(b=>b.classList.toggle('active', b.dataset.tab===tab));
   document.querySelectorAll('.tab-panel').forEach(p=>p.classList.toggle('active', p.id==='tab-'+tab));
+}
+
+/* ---------- CUSTOMER TRACKING ---------- */
+async function loadTracking(){
+  const r=await fetch('/api/admin/analytics?password='+encodeURIComponent(PASSWORD));if(!r.ok)return;const d=await r.json();
+  const cards=Object.entries(d.summary||{}).map(([k,v])=>'<div style="background:var(--teal-100);padding:14px;border-radius:12px;min-width:130px"><b style="font-size:1.5rem">'+Number(v).toLocaleString()+'</b><div>'+k.replace(/[A-Z]/g,' $&')+'</div></div>').join('');
+  document.getElementById('trackingSummary').innerHTML='<div style="display:flex;gap:10px;flex-wrap:wrap">'+cards+'</div>';
+  function table(rows,heads){return rows.length?'<div style="overflow:auto"><table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table></div>':'<p class="empty">Abhi data available nahi.</p>';}
+  document.getElementById('trackingPages').innerHTML=table((d.popularPages||[]).map(x=>'<tr><td>'+escAttr(x.page)+'</td><td>'+x.views+'</td></tr>'),['Page','Views']);
+  document.getElementById('trackingProducts').innerHTML=table((d.popularProducts||[]).map(x=>'<tr><td>'+escAttr(x.productName)+'</td><td>'+x.views+'</td></tr>'),['Product','Views']);
+  const cr=await fetch('/api/admin/customers?password='+encodeURIComponent(PASSWORD));const customers=cr.ok?await cr.json():[];
+  document.getElementById('trackingCustomers').innerHTML=table(customers.map(x=>'<tr><td>'+escAttr(x.name||'—')+'</td><td>'+escAttr(x.phone||'—')+'<br>'+escAttr(x.email||'')+'</td><td>'+escAttr(x.city||'—')+'<br>'+escAttr(x.address||'')+'</td><td>'+Number(x.orderCount||0)+'</td><td>Rs. '+Number(x.totalSpent||0).toLocaleString()+'</td><td>'+escAttr(x.lastSessionId||'—')+'</td><td>'+escAttr(x.lastOrderAt||'—')+'</td></tr>'),['Customer','Contact','Address','Orders','Total spent','Visitor ID','Last order']);
+  document.getElementById('trackingSessions').innerHTML=table((d.sessions||[]).map(x=>'<tr><td>'+escAttr(x.customerName||'Guest visitor')+(x.orderId?'<br>Order: '+escAttr(x.orderId):'')+'</td><td>'+escAttr(x.sessionId)+'</td><td>'+Number(x.pageViews||0)+'</td><td>'+escAttr((x.pages||[]).map(p=>p.page).join(' → ')||x.currentPage||'—')+'</td><td>'+new Date(x.startedAt).toLocaleString()+'</td><td>'+new Date(x.lastSeenAt).toLocaleString()+'</td><td>'+escAttr(x.device||'—')+'</td></tr>'),['Customer','Visitor ID','Page views','Pages visited','First visit','Last seen','Device']);
+  document.getElementById('trackingEvents').innerHTML=table((d.events||[]).map(x=>'<tr><td>'+new Date(x.at).toLocaleString()+'</td><td>'+escAttr(x.type)+'</td><td>'+escAttr(x.page||'')+'</td><td>'+escAttr(x.label||x.productId||x.term||'')+'</td><td>'+escAttr(x.sessionId)+'</td></tr>'),['Time','Activity','Page','Details','Visitor ID']);
 }
 
 /* ---------- ORDERS ---------- */
@@ -3994,7 +4199,7 @@ function siteFooter() {
 }
 const page = (head, body) => '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' + head +
   '<style>a{color:#6b1f45}h1,h2{color:#22303a}.wrapper{max-width:1000px;margin:auto;padding:16px}body{background:#faf7f2;margin:0;padding:0;line-height:1.5}.wrapper img{max-width:100%;max-height:60vh}.wrapper input,.wrapper select,.wrapper textarea{display:block;width:100%;margin:6px 0;padding:8px;font:inherit}</style></head><body>' +
-  siteHeader() + '<main class="wrapper">' + body + '</main>' + siteFooter() + '</body></html>';
+  siteHeader() + '<main class="wrapper">' + body + '</main>' + siteFooter() + '<script src="/visitor-tracking.js" defer></script>' + '</body></html>';
 
 app.get('/', (req, res) => {
   const data = readData(), s = data.settings || {};
@@ -4005,7 +4210,7 @@ app.get('/', (req, res) => {
     description: desc, priceRange: 'PKR', image: baseUrl + '/images/maroon-velvet-suit.webp',
     address: { '@type': 'PostalAddress', streetAddress: 'Dak Khana Road', addressLocality: AREA, postalCode: '50400', addressRegion: 'Punjab', addressCountry: 'PK' }, hasMap: s.locationUrl, areaServed: { '@type': 'Country', name: 'Pakistan' }, sameAs: s.tiktok ? [s.tiktok] : undefined };
   const graph = { '@context': 'https://schema.org', '@graph': [store, { '@type': 'WebSite', '@id': baseUrl + '/#website', url: baseUrl + '/', name: s.shopName || 'Little Army', inLanguage: 'en-PK', publisher: { '@id': baseUrl + '/#store' } }] };
-  res.type('html').send(STORE_HTML.replace(/<title>[\s\S]*?<\/title>/, () => seoHead(req, '/', title, desc, '/images/maroon-velvet-suit.webp', 'kids wear Pakistan, ladies wear Pakistan, baby clothes, kids clothing online, ladies fashion, Mandi Bahauddin, cash on delivery Pakistan') + ld(graph)).replace('</body>', () => (s.tiktok ? '<a href="' + esc(s.tiktok) + '" target="_blank" rel="noopener" style="position:fixed;left:16px;bottom:16px;z-index:40;background:#111;color:#fff;padding:12px 18px;border-radius:999px;text-decoration:none;font-weight:700">TikTok</a>' : '') + '</body>'));
+  res.type('html').send(STORE_HTML.replace(/<title>[\s\S]*?<\/title>/, () => seoHead(req, '/', title, desc, '/images/maroon-velvet-suit.webp', 'kids wear Pakistan, ladies wear Pakistan, baby clothes, kids clothing online, ladies fashion, Mandi Bahauddin, cash on delivery Pakistan') + ld(graph)).replace('</body>', () => (s.tiktok ? '<a href="' + esc(s.tiktok) + '" target="_blank" rel="noopener" style="position:fixed;left:16px;bottom:16px;z-index:40;background:#111;color:#fff;padding:12px 18px;border-radius:999px;text-decoration:none;font-weight:700">TikTok</a>' : '') + '<script src="/visitor-tracking.js" defer></script></body>'));
 });
 
 // ---------------- TIKTOK ----------------
@@ -4049,7 +4254,6 @@ app.get('/products', (req, res) => {
     '<h1>Little Army products</h1><div class="grid">' + data.products.map(p => '<a class="card" href="/product/' + encodeURIComponent(p.id) + '"><div class="pic">' +
       (p.image ? '<img src="' + esc(p.image) + '" alt="' + esc(p.name) + '" loading="lazy">' : 'Picture jald aa rahi hai') +
       '</div><p><b>' + esc(p.name) + '</b><br>Rs. ' + enrichProduct(p, data.categories).finalPrice.toLocaleString('en-PK') + '</p>' +
-      ((data.reviews || []).filter(r => r.ok && r.productId === p.id).slice(-2).map(r => '<p style="font-size:13px;overflow-wrap:anywhere"><b>' + esc(r.name) + '</b> ' + '★'.repeat(r.rating) + '<br>' + esc(r.text.slice(0, 120)) + '</p>').join('') || '<p style="font-size:13px;color:#777">Abhi koi review nahi</p>') +
       '</a>').join('') + '</div>'));
 });
 
@@ -4111,6 +4315,7 @@ app.get('/admin.html', (req, res) => res.type('html').send(ADMIN_HTML));
 app.get('/admin', (req, res) => res.type('html').send(ADMIN_HTML));
 
 app.listen(PORT, () => {
+  if (ADMIN_PASSWORD === 'littlearmy2026') console.warn('SECURITY WARNING: Set a strong ADMIN_PASSWORD environment variable before deploying publicly.');
   console.log('Little Army running on port ' + PORT);
   console.log('Shop:  http://localhost:' + PORT + '/');
   console.log('Admin: http://localhost:' + PORT + '/admin.html');
